@@ -54,11 +54,20 @@ CDX_URL = (
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
-def get(url: str, delay: float = 1.0) -> requests.Response:
+def get(url: str, delay: float = 1.0, retries: int = 4) -> requests.Response:
     time.sleep(delay)
-    resp = requests.get(url, timeout=30, headers={"User-Agent": "research-scraper/1.0"})
-    resp.raise_for_status()
-    return resp
+    for attempt in range(retries):
+        try:
+            resp = requests.get(url, timeout=60, headers={"User-Agent": "research-scraper/1.0"})
+            resp.raise_for_status()
+            return resp
+        except Exception as e:
+            if attempt == retries - 1:
+                raise
+            wait = 30 * (2 ** attempt)  # 30, 60, 120 seconds
+            print(f"    Retry {attempt+1}/{retries-1} after {wait}s ({e})")
+            time.sleep(wait)
+    raise RuntimeError("unreachable")
 
 
 def slug(title: str) -> str:
@@ -72,39 +81,46 @@ def slug(title: str) -> str:
 def extract_releases_from_listing(html: str) -> list[dict]:
     """
     Extract individual press release blocks from a harriscountyda.com/news_updates page.
-    The page embeds full release text in a repeating pattern:
-      <h2 or h3> Title </h2>
-      <p> Body text... </p>
-      ...
-    Returns list of {"title": str, "body": str}
+    Structure alternates: <li class="row"> (title in h3) followed by
+    <div class="row mb-4 pb-4 border-bottom"> (body text).
+    Returns list of {"title": str, "body": str, "url": str}
     """
     s = BeautifulSoup(html, "html.parser")
-
-    # Remove nav, header, footer boilerplate
-    for tag in s(["nav", "header", "footer", "script", "style"]):
+    for tag in s(["script", "style"]):
         tag.decompose()
 
     releases = []
 
-    # Releases are grouped under heading tags (h2/h3) in the main content area
-    main = s.find("main") or s.find("div", class_=re.compile(r"content|main|body", re.I)) or s
-
-    headings = main.find_all(["h2", "h3"])
-    for h in headings:
+    for li in s.find_all("li", class_="row"):
+        h = li.find(["h2", "h3"])
+        if not h:
+            continue
         title = h.get_text(strip=True)
         if len(title) < 20:
-            continue  # skip short nav headings
-        # Collect sibling paragraphs until the next heading
-        body_parts = []
-        for sib in h.find_next_siblings():
-            if sib.name in ("h2", "h3"):
+            continue
+        # Extract the canonical article URL from the anchor
+        a = h.find("a", href=True)
+        url = ""
+        if a:
+            href = a["href"]
+            # Strip Wayback prefix if present
+            url = re.sub(r"^/web/\d+/", "", href)
+            if not url.startswith("http"):
+                url = "https://www.harriscountyda.com" + url
+
+        # Body is in the next sibling div
+        body = ""
+        for sib in li.next_siblings:
+            if not hasattr(sib, "name") or not sib.name:
+                continue
+            if sib.name == "li":
                 break
-            text = sib.get_text(separator=" ", strip=True)
-            if text:
-                body_parts.append(text)
-        body = "\n\n".join(body_parts)
-        if len(body) > 100:  # only keep releases with substantive text
-            releases.append({"title": title, "body": body})
+            if sib.name == "div" and "row" in (sib.get("class") or []):
+                body = sib.get_text(separator="\n", strip=True)
+                break
+
+        if len(body) > 100:
+            releases.append({"title": title, "body": body, "url": url})
 
     return releases
 
@@ -132,7 +148,7 @@ def main():
     LINKS_FILE.parent.mkdir(parents=True, exist_ok=True)
 
     print("Fetching CDX index of archived listing pages...")
-    resp = requests.get(CDX_URL, timeout=60)
+    resp = get(CDX_URL, delay=2.0, retries=5)
     rows = resp.json()
     listing_pages = [(r[0], r[1]) for r in rows[1:]]  # skip header
     print(f"Found {len(listing_pages)} archived listing page snapshots")
@@ -165,8 +181,8 @@ def main():
 
             fname = release_filename(title, ts)
             full_text = f"{title}\n\n{rel['body']}"
-            fake_url = f"https://www.harriscountyda.com/news_updates/{slug(title)}"
-            saved_urls.append(fake_url)
+            article_url = rel.get("url") or f"https://www.harriscountyda.com/news_updates/{slug(title)}"
+            saved_urls.append(article_url)
 
             if not args.dry_run:
                 (OUT_DIR / fname).write_text(full_text + "\n")
