@@ -200,10 +200,16 @@ def main():
     if Path(output_path).exists():
         with open(output_path, newline="") as f:
             reader = csv.DictReader(f)
-            for row in reader:
-                done.add(row["filename"])
+            good_rows = [r for r in reader if r["announcement_type"] != "ERROR"]
+        for row in good_rows:
+            done.add(row["filename"])
+        # Rewrite file with only good rows (drops error rows so they'll be retried)
+        with open(output_path, "w", newline="", encoding="utf-8") as f:
+            writer2 = csv.DictWriter(f, fieldnames=["filename", "county", "announcement_type", "crime_type"])
+            writer2.writeheader()
+            writer2.writerows(good_rows)
         write_header = False
-        print(f"Resuming — {len(done)} already classified in {output_path}")
+        print(f"Resuming — {len(done)} successfully classified, re-trying any errors")
 
     remaining = [(c, p) for c, p in files_to_classify if Path(p).name not in done]
     print(f"{len(remaining)} files to classify\n")
